@@ -46,6 +46,11 @@ func TestGetVersion(t *testing.T) {
 			path:     "/home/user/.config/discordptb/app-0.0.150/modules/discord_desktop_core-1/discord_desktop_core/core.asar",
 			expected: "0.0.150",
 		},
+		{
+			name:     "macOS launcher layout: bundle nested in version dir",
+			path:     "/Users/me/Library/Application Support/discord/app-0.0.428/Discord.app/Contents/Resources",
+			expected: "0.0.428",
+		},
 
 		// Edge cases
 		{
@@ -162,6 +167,16 @@ func TestGetChannel(t *testing.T) {
 			name:     "macOS stable bundle name",
 			path:     filepath.Join("/Applications", "Discord.app", "Contents", "Resources"),
 			expected: models.Stable,
+		},
+		{
+			name:     "macOS launcher layout: stable bundle nested in version dir",
+			path:     filepath.Join("/Users", "me", "Library", "Application Support", "discord", "app-0.0.428", "Discord.app", "Contents", "Resources"),
+			expected: models.Stable,
+		},
+		{
+			name:     "macOS launcher layout: canary bundle nested in version dir",
+			path:     filepath.Join("/Users", "me", "Library", "Application Support", "discordcanary", "app-0.0.90", "Discord Canary.app", "Contents", "Resources"),
+			expected: models.Canary,
 		},
 		{
 			name:     "flatpak dashed canary dir",

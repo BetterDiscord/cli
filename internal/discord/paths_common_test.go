@@ -321,3 +321,193 @@ func TestNewResourcesInstall_FallsBackToPath(t *testing.T) {
 		t.Errorf("Version = %q, expected 0.0.90 from path", install.Version)
 	}
 }
+
+// writeMacLauncher creates the launcher bundle Discord ships on macOS: a
+// regular .app whose Contents/Resources holds a launcher.conf but no app archive.
+func writeMacLauncher(t *testing.T, bundle string) {
+	t.Helper()
+	resources := filepath.Join(bundle, "Contents", "Resources")
+	if err := os.MkdirAll(resources, 0755); err != nil {
+		t.Fatalf("Failed to create launcher resources dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(resources, "launcher.conf"), []byte(`channel = "stable"`), 0644); err != nil {
+		t.Fatalf("Failed to write launcher.conf: %v", err)
+	}
+}
+
+// macVersionDir lays out one launcher-managed version dir the way Discord does
+// on macOS and returns the resources dir of its nested bundle, left unseeded so
+// each test picks the state (pristine, injected, broken) it needs:
+//
+//	{channelDir}/app-{version}/{bundle}/Contents/Resources   <- returned
+//	{channelDir}/app-{version}/launcher/{bundle}             (launcher copy)
+//	{channelDir}/app-{version}/modules
+func macVersionDir(t *testing.T, channelDir string, version string, bundle string) string {
+	t.Helper()
+	versionDir := filepath.Join(channelDir, "app-"+version)
+	resources := filepath.Join(versionDir, bundle, "Contents", "Resources")
+	if err := os.MkdirAll(resources, 0755); err != nil {
+		t.Fatalf("Failed to create bundle resources dir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(versionDir, "modules"), 0755); err != nil {
+		t.Fatalf("Failed to create modules dir: %v", err)
+	}
+	writeMacLauncher(t, filepath.Join(versionDir, "launcher", bundle))
+	return resources
+}
+
+// Regression: Discord's macOS launcher keeps the real app under
+// ~/Library/Application Support/{channel}/app-{version}/{Name}.app instead of in
+// /Applications. Every path a user (or discovery) can hand us must resolve to
+// the nested bundle's resources.
+func TestResolveResources_MacVersionedBundle(t *testing.T) {
+	channelDir := filepath.Join(t.TempDir(), "discord")
+	resources := macVersionDir(t, channelDir, "0.0.428", "Discord.app")
+	writeAppAsar(t, resources)
+
+	tests := []struct {
+		name     string
+		proposed string
+	}{
+		{"channel dir", channelDir},
+		{"version dir", filepath.Join(channelDir, "app-0.0.428")},
+		{"nested bundle", filepath.Join(channelDir, "app-0.0.428", "Discord.app")},
+		{"resources dir", resources},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := resolveResources(tt.proposed); got != resources {
+				t.Errorf("resolveResources(%q) = %q, expected %q", tt.proposed, got, resources)
+			}
+		})
+	}
+}
+
+// An injected nested bundle (app.asar renamed away) must keep resolving, or it
+// could no longer be repaired or uninstalled.
+func TestResolveResources_MacVersionedBundle_Injected(t *testing.T) {
+	channelDir := filepath.Join(t.TempDir(), "discord")
+	resources := macVersionDir(t, channelDir, "0.0.428", "Discord.app")
+	writeInjectedResources(t, resources)
+
+	for _, proposed := range []string{channelDir, filepath.Join(channelDir, "app-0.0.428")} {
+		if got := resolveResources(proposed); got != resources {
+			t.Errorf("resolveResources(%q) = %q, expected %q", proposed, got, resources)
+		}
+	}
+}
+
+func TestResolveResources_MacVersionedBundle_PicksLatestValid(t *testing.T) {
+	channelDir := filepath.Join(t.TempDir(), "discord")
+	writeAppAsar(t, macVersionDir(t, channelDir, "0.0.999", "Discord.app"))
+	latest := macVersionDir(t, channelDir, "0.0.1000", "Discord.app")
+	writeAppAsar(t, latest)
+	// A newer version dir whose bundle has no app archive yet (interrupted
+	// update) must be skipped rather than chosen or failing resolution.
+	macVersionDir(t, channelDir, "0.0.1001", "Discord.app")
+
+	if got := resolveResources(channelDir); got != latest {
+		t.Errorf("resolveResources(%q) = %q, expected latest valid %q", channelDir, got, latest)
+	}
+}
+
+// The launcher is a bundle too, but it carries no app archive, so neither the
+// one in /Applications nor the copy inside a version dir is an install.
+func TestResolveResources_MacLauncherIsNotAnInstall(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	launcher := filepath.Join(tmpDir, "Applications", "Discord.app")
+	writeMacLauncher(t, launcher)
+	if got := resolveResources(launcher); got != "" {
+		t.Errorf("resolveResources(launcher) = %q, expected no install", got)
+	}
+
+	// A version dir holding only the launcher copy and modules (no app archive
+	// in the nested bundle) has nothing to inject into.
+	channelDir := filepath.Join(tmpDir, "discord")
+	macVersionDir(t, channelDir, "0.0.428", "Discord.app")
+	for _, proposed := range []string{channelDir, filepath.Join(channelDir, "app-0.0.428")} {
+		if got := resolveResources(proposed); got != "" {
+			t.Errorf("resolveResources(%q) = %q, expected no install", proposed, got)
+		}
+	}
+}
+
+func TestValidateUnixStyleInstall_MacVersionedBundle(t *testing.T) {
+	t.Run("build_info present", func(t *testing.T) {
+		channelDir := filepath.Join(t.TempDir(), "discordcanary")
+		resources := macVersionDir(t, channelDir, "0.0.90", "Discord Canary.app")
+		writeAppAsar(t, resources)
+		if err := os.WriteFile(filepath.Join(resources, "build_info.json"),
+			[]byte(`{"releaseChannel":"canary","version":"0.0.91"}`), 0644); err != nil {
+			t.Fatalf("write build_info: %v", err)
+		}
+
+		result := validateUnixStyleInstall(channelDir, false, false)
+		if result == nil {
+			t.Fatalf("Expected install for %s", channelDir)
+		}
+		if result.ResourcesPath != resources {
+			t.Errorf("ResourcesPath = %s, expected %s", result.ResourcesPath, resources)
+		}
+		if result.Channel != models.Canary {
+			t.Errorf("Channel = %v, expected Canary", result.Channel)
+		}
+		if result.Version != "0.0.91" {
+			t.Errorf("Version = %q, expected 0.0.91 from build_info", result.Version)
+		}
+		if result.IsFlatpak || result.IsSnap {
+			t.Errorf("nested bundle should not flag flatpak/snap: %+v", result)
+		}
+	})
+
+	t.Run("falls back to path", func(t *testing.T) {
+		// No build_info.json: the channel comes from the bundle name and the
+		// version from the app-{version} segment.
+		channelDir := filepath.Join(t.TempDir(), "discordptb")
+		resources := macVersionDir(t, channelDir, "0.0.150", "Discord PTB.app")
+		writeAppAsar(t, resources)
+
+		result := validateUnixStyleInstall(channelDir, false, false)
+		if result == nil {
+			t.Fatalf("Expected install for %s", channelDir)
+		}
+		if result.Channel != models.PTB {
+			t.Errorf("Channel = %v, expected PTB from path", result.Channel)
+		}
+		if result.Version != "0.0.150" {
+			t.Errorf("Version = %q, expected 0.0.150 from path", result.Version)
+		}
+	})
+}
+
+// End to end for the launcher layout: with the launcher bundle and the channel
+// dir both on the search path, discovery reports exactly the versioned install.
+func TestGetAllInstalls_MacLauncherManagedInstall(t *testing.T) {
+	origPaths, origInstalls := searchPaths, allDiscordInstalls
+	t.Cleanup(func() { searchPaths, allDiscordInstalls = origPaths, origInstalls })
+
+	tmpDir := t.TempDir()
+	launcher := filepath.Join(tmpDir, "Applications", "Discord.app")
+	writeMacLauncher(t, launcher)
+	channelDir := filepath.Join(tmpDir, "Library", "Application Support", "discord")
+	resources := macVersionDir(t, channelDir, "0.0.428", "Discord.app")
+	writeAppAsar(t, resources)
+	if err := os.WriteFile(filepath.Join(resources, "build_info.json"),
+		[]byte(`{"releaseChannel":"stable","version":"0.0.428"}`), 0644); err != nil {
+		t.Fatalf("write build_info: %v", err)
+	}
+
+	searchPaths = []string{launcher, channelDir}
+	installs := GetAllInstalls()
+
+	if total := len(installs[models.Stable]) + len(installs[models.Canary]) + len(installs[models.PTB]); total != 1 {
+		t.Fatalf("expected exactly 1 install, got %d: %+v", total, installs)
+	}
+	if got := GetSuggestedPath(models.Stable); got != resources {
+		t.Errorf("GetSuggestedPath(Stable) = %q, expected %q", got, resources)
+	}
+	if got := installs[models.Stable][0].Version; got != "0.0.428" {
+		t.Errorf("Version = %q, expected 0.0.428", got)
+	}
+}
