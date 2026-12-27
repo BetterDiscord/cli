@@ -228,3 +228,63 @@ func TestDownloadJSON_InvalidURL(t *testing.T) {
 		t.Error("DownloadJSON() should have returned an error for invalid URL")
 	}
 }
+
+func TestDownloadFile_FailureLeavesDestinationUnchanged(t *testing.T) {
+	tests := []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{"HTTP error", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}},
+		{"truncated response", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "100")
+			_, _ = w.Write([]byte("incomplete"))
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(tt.handler)
+			defer server.Close()
+			dir := t.TempDir()
+			existing := filepath.Join(dir, "existing.asar")
+			missing := filepath.Join(dir, "missing.asar")
+			if err := os.WriteFile(existing, []byte("valid previous download"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			for _, dest := range []string{existing, missing} {
+				if _, err := DownloadFile(server.URL, dest); err == nil {
+					t.Errorf("DownloadFile(%q) unexpectedly succeeded", dest)
+				}
+			}
+			got, err := os.ReadFile(existing)
+			if err != nil || string(got) != "valid previous download" {
+				t.Errorf("existing destination changed: content=%q, err=%v", got, err)
+			}
+			if _, err := os.Stat(missing); !os.IsNotExist(err) {
+				t.Errorf("missing destination now exists or could not be checked: %v", err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 1 {
+				t.Errorf("failed download left temporary files: %v, err=%v", entries, err)
+			}
+		})
+	}
+}
+
+func TestDownloadFile_ReplacesExistingDestination(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("new file"))
+	}))
+	defer server.Close()
+	dest := filepath.Join(t.TempDir(), "existing.asar")
+	if err := os.WriteFile(dest, []byte("old content"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DownloadFile(server.URL, dest); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dest); err != nil || string(got) != "new file" {
+		t.Errorf("destination not replaced: content=%q, err=%v", got, err)
+	}
+}
