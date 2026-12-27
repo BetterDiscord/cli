@@ -126,6 +126,9 @@ func TestDownload_GitHubMissingAsset(t *testing.T) {
 	if err := install.download(false); err == nil {
 		t.Fatal("expected an error when the betterdiscord.asar asset is missing")
 	}
+	if install.IsAsarInstalled() {
+		t.Error("a failed website download followed by failed GitHub fallback must not leave an installed asar")
+	}
 }
 
 func TestDownload_DevBuildUsesCanaryAndSkipsWebsite(t *testing.T) {
